@@ -1,0 +1,2 @@
+# servalbot
+Bot for entertenaiment
