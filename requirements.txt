@@ -1,0 +1,5 @@
+# Saki Social Pro | Python 3.11+ recommended
+# AltAmino client (includes its declared networking dependencies).
+altamino @ https://github.com/altamino/altamino.py/archive/refs/heads/main.zip
+# GIF and image processing.
+Pillow>=10.0
