@@ -3,7 +3,7 @@
 # Configuración editable: COMMUNITY_LINKS, WALL_WELCOME_ENABLED y los intervalos.
 # Los TXT originales tienen prioridad y se leen sin modificar. No se persiste historial.
 """Saki Social Pro: Bot de bienvenida en el muro y acciones básicas.
-Proximamente Nuevas funciones
+Interacciones, juegos rápidos, perfiles, consultas y multimedia.
 """
 import os
 import sys
@@ -11,6 +11,8 @@ import time
 import random
 import re
 import base64
+import binascii
+import hashlib
 import unicodedata
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +25,10 @@ from getpass import getpass
 from io import BytesIO
 from pathlib import Path
 from threading import Event, Lock, Semaphore, Thread
+from urllib.parse import urlencode, urlsplit
+
 import altamino
+import httpx
 from altamino.utils.generators import Generator
 try:
     from PIL import Image
@@ -35,7 +40,7 @@ COMMUNITIES_FILE = BASE_DIR / 'bienvenida_comunidades.txt'
 WALL_WELCOME_MESSAGE_FILE = BASE_DIR / 'bienvenida_muro.txt'
 DEVICE_ID_FILE = BASE_DIR / 'altamino_device_id.txt'
 IMAGE_DIR = BASE_DIR / 'bot_imagenes'
-WALL_WELCOME_ENABLED = false
+WALL_WELCOME_ENABLED = False
 WALL_WELCOME_SCAN_SECONDS = 120
 WALL_WELCOME_COMMENT_DELAY_SECONDS = 3
 WALL_WELCOME_MAX_PER_SCAN = 5
@@ -55,6 +60,20 @@ class InteractionSpec:
     template: str
     aliases: tuple[str, ...]
 _INTERACTION_SCHEMA: Final = (InteractionSpec('pat', '🐾 {actor} le ha dado pat a {target}.', ('!pat',)), InteractionSpec('abrazo', '🫂 {actor} le dio un abrazo a {target}.', ('!abrazo', '!hug', '!abrazar')), InteractionSpec('saludo', '👋 {actor} saludó a {target}.', ('!saludo', '!wave')), InteractionSpec('choca', '🙌 {actor} chocó los cinco con {target}.', ('!choca', '!highfive')), InteractionSpec('aplauso', '👏 {actor} aplaudió a {target}.', ('!aplauso',)), InteractionSpec('consuelo', '💛 {actor} le dio ánimos a {target}.', ('!consuelo',)), InteractionSpec('beso', '😘 {actor} le mandó un beso a {target}.', ('!beso',)), InteractionSpec('apapacho', '🫂 {actor} le dio un apapacho a {target}.', ('!apapacho',)), InteractionSpec('poke', '👉 {actor} le dio un toque a {target}.', ('!poke',)), InteractionSpec('animar', '✨ {actor} animó a {target}.', ('!animar',)), InteractionSpec('cumplido', '🌟 {actor} le dedicó un cumplido a {target}.', ('!cumplido',)), InteractionSpec('baila', '💃 {actor} bailó con {target}.', ('!baila',)))
+_INTERACTION_SCHEMA += (
+    InteractionSpec('marry', '💍 {actor} y {target} celebran una boda ficticia.', ('!matrimonio',)),
+    InteractionSpec('wanted', '🔎 {actor} puso a {target} en un cartel de «Se busca».', ('!wanted',)),
+    InteractionSpec('medal', '🏅 {actor} le entregó una medalla a {target}.', ('!medal',)),
+    InteractionSpec('beso', '🎬 {actor} le mandó un beso de película a {target}.', ('!lip',)),
+    InteractionSpec('slap', '💥 {actor} y {target} protagonizaron una escena de caricatura.', ('!slap',)),
+    InteractionSpec('door', '🚪 ¡Toc, toc! {actor} llamó a la puerta de {target}.', ('!door',)),
+    InteractionSpec('jail', '🔒 {actor} mandó a {target} a una celda de caricatura.', ('!jail',)),
+    InteractionSpec('disable', '⏸️ {actor} puso en pausa la carrera de {target}.', ('!disable',)),
+    InteractionSpec('gay', '🌈 {actor} celebró el orgullo con {target}.', ('!gay',)),
+    InteractionSpec('slipper', '🩴 {actor} y {target} protagonizaron un chanclazo de caricatura.', ('!slipper',)),
+    InteractionSpec('wtf', '😵 {actor} se quedó sin palabras por lo que hizo {target}.', ('!wtf',)),
+    InteractionSpec('trash', '♻️ {actor} activó el modo reciclaje con {target}.', ('!trash',)),
+)
 _INTERACTION_INDEX: Final = MappingProxyType({alias: spec for spec in _INTERACTION_SCHEMA for alias in spec.aliases})
 _CONTROL_ALIASES: Final = frozenset(('!ayuda', '!comandos'))
 
@@ -214,8 +233,169 @@ def _extract_single_mention(event, argument):
         return None
     name = ''.join((c for c in argument if unicodedata.category(c) != 'Cf'))
     return (str(ids[0]), _normalize_display_identity(name.strip().lstrip('@').replace('<@', '').replace('@>', '') or 'usuario'))
-COMMANDS: Final = frozenset(_INTERACTION_INDEX) | _CONTROL_ALIASES
-HELP = '[B]SAKI SOCIAL PRO · INTERACCIONES SOCIALES\n\n🐾 !pat · !abrazo (!hug, !abrazar) · !saludo (!wave) · !choca (!highfive)\n!aplauso · !consuelo · !beso · !apapacho · !poke · !animar · !cumplido · !baila\n\nUsa una mención: !pat @usuario.\n!ayuda · !comandos. Sin contadores ni historial.'
+_TEXT_CHOICES = {'!frase': ['La suerte favorece a quien se atreve.',
+            'Cada gran aventura empieza con un primer paso.',
+            'Hoy es buen día para aprender algo nuevo.',
+            'La creatividad también cuenta como superpoder.'],
+ '!8ball': ['Sí, parece una buena idea.',
+            'Las señales apuntan que sí.',
+            'Mejor espera un poco.',
+            'No contaría con ello.',
+            'Pregunta otra vez después de comer algo.',
+            'El destino dice: quizá.'],
+ '!chiste': ['¿Qué hace una abeja en el gimnasio? ¡ zum-ba!',
+             '¿Cuál es el colmo de un jardinero? Que siempre lo dejen plantado.',
+             '¿Qué le dijo un bit al otro? Nos vemos en el bus.',
+             '¿Por qué el libro de matemáticas estaba triste? Porque tenía muchos problemas.',
+             '¿Qué hace una computadora cuando tiene frío? Cierra Windows.'],
+ '!verdad': ['¿Qué canción te sabes casi completa aunque te dé un poco de vergüenza admitirlo?',
+             '¿Qué talento inútil te gustaría dominar?',
+             '¿Cuál fue tu mejor descubrimiento reciente?',
+             '¿Qué personaje de ficción invitarías a conversar?',
+             '¿Qué comida podrías repetir durante una semana?',
+             '¿Qué pequeño detalle siempre consigue alegrarte el día?',
+             '¿Qué juego o serie recomendarías sin pensarlo?',
+             '¿Cuál es una meta divertida que te gustaría cumplir este año?'],
+ '!reto': ['Describe tu día usando solo tres emojis.',
+           'Escribe una frase como si fueras el narrador de una película épica.',
+           'Recomienda una canción al chat y explica tu elección en una línea.',
+           'Inventa un nombre de superhéroe para la persona que escribió antes.',
+           'Cuenta un chiste malo; cuanto peor, mejor.',
+           'Escribe un cumplido amable para alguien del chat.',
+           'Resume tu película favorita como si fuera una noticia urgente.',
+           'Crea un lema para este chat en menos de diez palabras.'],
+ '!dato': ['Los pulpos tienen tres corazones.', 'Los caballitos de mar nadan erguidos.'],
+ '!cartacuriosa': ['Los pulpos tienen tres corazones.', 'Los caballitos de mar nadan erguidos.'],
+ '!consejo': ['Si una tarea te abruma, elige el paso más pequeño que puedas completar hoy.']}
+
+_ASSET_COMMANDS = {
+    "!perrito": "perrito", "!gato": "gato", "!zorro": "zorro", "!panda": "panda",
+    "!pandarojo": "pandarojo", "!mapache": "mapache", "!koala": "koala",
+    "!canguro": "canguro", "!ballena": "ballena", "!ave": "ave",
+    "!meme": "meme", "!neko": "neko", "!animefoto": "animefoto",
+}
+_PROFILE_COMMANDS = frozenset(("!ficha", "!perfil", "!perfilbot", "!icon", "!tarjeta"))
+_ANILIST_COMMANDS = frozenset(("!anime", "!manga", "!personaje", "!opening"))
+_IMAGE_COMMANDS = frozenset(("!sticker", "!miniatura", "!comprimir", "!descarga", "!stickerimg", "!stickergif"))
+_QUICK_COMMANDS = frozenset((
+    "!ping", "!dado", "!moneda", "!elige", "!rps", "!ship", "!imagen",
+    "!quizuma", "!anagrama", "!pokemon", "!clima",
+))
+COMMANDS: Final = (
+    frozenset(_INTERACTION_INDEX) | _CONTROL_ALIASES | _TEXT_CHOICES.keys()
+    | _ASSET_COMMANDS.keys() | _PROFILE_COMMANDS | _ANILIST_COMMANDS | _IMAGE_COMMANDS | _QUICK_COMMANDS
+)
+_HELP_SECTIONS = {
+    "interacciones": "🐾 " + " · ".join(spec.aliases[0] for spec in _INTERACTION_SCHEMA) + " · !ship\nUsa una mención, por ejemplo !pat @usuario.",
+    "juegos": "🎲 !dado [caras] · !moneda · !rps piedra|papel|tijera · !elige opción | opción\n"
+              "!8ball <pregunta> · !verdad · !reto · !chiste · !frase · !dato · !consejo · !cartacuriosa\n"
+              "!quizuma [personajes|cumpleaños|música] · !anagrama",
+    "perfil": "👤 !ficha [@usuario] · !perfil [@usuario] · !perfilbot · !icon [@usuario]\n"
+              "!tarjeta [@usuario] · !anime <título> · !manga <título> · !personaje <nombre>\n"
+              "!pokemon <nombre o número> · !opening <anime> · !clima <ciudad> · !ping",
+    "multimedia": "🖼️ !imagen [archivo|random] | [texto]\n"
+                  "Responde a una imagen: !sticker · !miniatura · !comprimir · !descarga · !stickerimg · !stickergif\n"
+                  "Imágenes locales: " + " · ".join(_ASSET_COMMANDS),
+}
+HELP = "[B]SAKI SOCIAL PRO\n\n" + "\n\n".join(_HELP_SECTIONS.values())
+
+
+_QUIZ_UMA = {
+    "personajes": (
+        ("¿Qué corredora protagoniza la primera temporada del anime?", "Special Week"),
+        ("¿Qué corredora es conocida como la Emperatriz?", "Symboli Rudolf"),
+    ),
+    "cumpleaños": (("¿En qué mes cumple años Tokai Teio?", "Abril"),),
+    "música": (("Completa el título de la canción de Uma Musume «Umapyoi ___».", "Densetsu"),),
+}
+_ANAGRAMAS = ("estadio", "carrera", "entrenador", "victoria", "trofeo", "uniforme")
+
+
+def _consulta_pokemon(argumento: str) -> str:
+    nombre = re.sub(r"\s+", "-", argumento.casefold())
+    if not re.fullmatch(r"[a-z0-9-]{1,80}", nombre):
+        return "Uso: !pokemon <nombre o número>"
+    respuesta = httpx.get(f"https://pokeapi.co/api/v2/pokemon/{nombre}", timeout=10)
+    if respuesta.status_code == 404:
+        return "No encontré ese Pokémon."
+    respuesta.raise_for_status()
+    datos = respuesta.json()
+    tipos = " / ".join(item["type"]["name"] for item in datos["types"])
+    mensaje = f"Pokémon #{datos['id']} · {datos['name'].title()}\nTipos: {tipos}"
+    sprite = datos.get("sprites", {}).get("front_default")
+    return f"{mensaje}\n{sprite}" if sprite else mensaje
+
+
+def _consulta_clima(ciudad: str) -> str:
+    buscar = httpx.get(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": ciudad, "count": 1, "language": "es"}, timeout=10,
+    )
+    buscar.raise_for_status()
+    lugares = buscar.json().get("results") or []
+    if not lugares:
+        return "No encontré esa ciudad."
+    lugar = lugares[0]
+    pronostico = httpx.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": lugar["latitude"], "longitude": lugar["longitude"],
+            "current": "temperature_2m",
+            "daily": "temperature_2m_min,temperature_2m_max,precipitation_probability_max",
+            "timezone": "auto", "forecast_days": 1,
+        }, timeout=10,
+    )
+    pronostico.raise_for_status()
+    datos = pronostico.json()
+    diario = datos["daily"]
+    ubicacion = ", ".join(filter(None, (lugar["name"], lugar.get("country"))))
+    return (
+        f"🌤️ {ubicacion}\nAhora: {datos['current']['temperature_2m']} °C\n"
+        f"Hoy: {diario['temperature_2m_min'][0]}–{diario['temperature_2m_max'][0]} °C\n"
+        f"Probabilidad máxima de precipitación: {diario['precipitation_probability_max'][0]} %"
+    )
+
+
+def _consulta_anilist(command: str, argumento: str) -> str:
+    if command == "!personaje":
+        consulta = """
+        query ($search: String!) {
+            Character(search: $search) { name { full } siteUrl }
+        }"""
+        variables = {"search": argumento}
+    else:
+        consulta = """
+        query ($search: String!, $type: MediaType!) {
+            Media(search: $search, type: $type) {
+                title { romaji english } episodes chapters averageScore siteUrl
+            }
+        }"""
+        variables = {"search": argumento, "type": "ANIME" if command == "!anime" else "MANGA"}
+    respuesta = httpx.post(
+        "https://graphql.anilist.co", json={"query": consulta, "variables": variables}, timeout=10,
+    )
+    if respuesta.status_code == 404:
+        return "No encontré resultados en AniList."
+    respuesta.raise_for_status()
+    datos = respuesta.json().get("data") or {}
+    if command == "!personaje":
+        personaje = datos.get("Character")
+        if personaje:
+            return f"👤 {personaje['name']['full']}\n{personaje['siteUrl']}"
+    else:
+        ficha = datos.get("Media")
+        if ficha:
+            titulo = ficha["title"].get("english") or ficha["title"]["romaji"]
+            if command == "!opening":
+                busqueda = urlencode({"search_query": f"{titulo} anime opening official"})
+                return f"🎵 Openings de {titulo}\nhttps://www.youtube.com/results?{busqueda}"
+            filas = [f"📚 {titulo}"]
+            for campo, etiqueta in (("episodes", "Episodios"), ("chapters", "Capítulos"), ("averageScore", "Valoración de AniList")):
+                if ficha.get(campo) is not None:
+                    filas.append(f"{etiqueta}: {ficha[campo]}")
+            return "\n".join([*filas, ficha["siteUrl"]])
+    return "No encontré resultados en AniList."
+
 
 class _TemporalIndex(OrderedDict):
     __slots__ = ('_ttl', '_capacity')
@@ -451,12 +631,187 @@ class SocialInteractionRuntime:
         self._emit_binary_media(chat, random.choice(choices).read_bytes())
         return True
 
-    def _route_interaction(self, chat_id, author_id, event, command, argument):
+    def _perfil_sin_historial(self, chat_id, command, author_id, event, argument):
+        if command == "!perfilbot":
+            user_id = self.client.userId
+        elif argument:
+            target = _extract_single_mention(event, argument)
+            if target is None:
+                return f"Uso: {command} @usuario (una mención real)."
+            user_id = target[0]
+        else:
+            user_id = author_id
+        respuesta = self.client.req.make_request(
+            "GET", f"/x{self._active_namespace()}/s/user-profile/{user_id}"
+        ).json()
+        perfil = respuesta.get("userProfile") or {}
+        if not perfil:
+            return "AltAmino no devolvió el perfil."
+        if command == "!icon":
+            return perfil.get("icon") or "Este perfil no tiene una imagen disponible."
+        filas = [f"👤 {_normalize_display_identity(perfil.get('nickname'))}"]
+        for campo, etiqueta in (("level", "Nivel"), ("reputation", "Reputación"), ("aminoId", "Amino ID")):
+            if perfil.get(campo) is not None:
+                filas.append(f"{etiqueta}: {perfil[campo]}")
+        if command == "!tarjeta":
+            if Image is None:
+                return "Instala Pillow para generar tarjetas."
+            from PIL import ImageDraw, ImageFont
+
+            tarjeta = Image.new("RGB", (780, 300), "#20192e")
+            dibujo = ImageDraw.Draw(tarjeta)
+            dibujo.rectangle((0, 0, 780, 10), fill="#c792ea")
+            dibujo.text((32, 32), "SAKI SOCIAL PRO  /  PERFIL", fill="#c792ea", font=ImageFont.load_default(size=22))
+            fuente = ImageFont.load_default(size=25)
+            for i, fila in enumerate(filas):
+                dibujo.text((32, 85 + i * 44), fila.replace("👤 ", "")[:48], fill="white", font=fuente)
+            salida = BytesIO()
+            tarjeta.save(salida, format="PNG")
+            self._emit_binary_media(chat_id, salida.getvalue())
+            return None
+        return "\n".join(filas)
+
+    def _imagen_citada(self, chat_id, event, command):
+        citado = getattr(event.message, "replyMessage", None)
+        if not isinstance(citado, dict):
+            return "Responde a un mensaje que contenga una imagen."
+        datos_inline = citado.get("mediaUploadValue")
+        url = citado.get("mediaValue")
+        if isinstance(datos_inline, str) and len(datos_inline) <= MAX_LOCAL_IMAGE_BYTES * 4 // 3 + 4:
+            try:
+                datos = base64.b64decode(datos_inline, validate=True)
+            except binascii.Error:
+                return "La imagen citada no es válida."
+        elif isinstance(url, str):
+            origen = urlsplit(url)
+            host = origen.hostname or ""
+            permitidos = ("altamino.top", "narvii.com", "aminoapps.com")
+            if (
+                origen.scheme != "https" or origen.username or origen.password
+                or not any(host == dominio or host.endswith("." + dominio) for dominio in permitidos)
+            ):
+                return "El archivo citado no está en un servidor de imágenes compatible."
+            with httpx.stream("GET", url, timeout=10, follow_redirects=False) as respuesta:
+                respuesta.raise_for_status()
+                buffer = bytearray()
+                for bloque in respuesta.iter_bytes():
+                    buffer.extend(bloque)
+                    if len(buffer) > MAX_LOCAL_IMAGE_BYTES:
+                        return "La imagen supera el tamaño permitido."
+                datos = bytes(buffer)
+        else:
+            return "AltAmino no proporcionó una imagen en el mensaje citado."
+        if Image is None:
+            return "Instala Pillow para usar los comandos de imagen."
+        with Image.open(BytesIO(datos)) as imagen:
+            if imagen.width * imagen.height > 20_000_000:
+                return "La imagen supera las dimensiones permitidas."
+            if command == "!stickergif":
+                if imagen.format != "GIF" or imagen.n_frames < 2:
+                    return "Responde a un GIF animado."
+                if imagen.width * imagen.height * imagen.n_frames > 35_000_000:
+                    return "El GIF supera el límite de procesamiento."
+                salida = _encode_media_under_budget(datos)
+                if not salida.startswith((b"GIF87a", b"GIF89a")):
+                    return "No se pudo conservar la animación dentro del límite."
+                self._emit_binary_media(chat_id, salida)
+                return None
+            if command == "!miniatura":
+                imagen.thumbnail((300, 300))
+            elif command in ("!sticker", "!stickerimg"):
+                imagen.thumbnail((480, 480))
+            salida = BytesIO()
+            imagen.convert("RGBA").save(salida, format="PNG", optimize=True)
+        self._emit_binary_media(chat_id, salida.getvalue())
+        return None
+
+    def _comando_sin_estado(self, chat_id, author_id, event, command, argument):
         if command in _CONTROL_ALIASES:
-            self._emit_text(chat_id, HELP)
-            return
+            ayuda = _HELP_SECTIONS.get(argument.casefold())
+            return ayuda or (HELP if not argument else "Categorías: interacciones, juegos, perfil y multimedia.")
+        if command in _TEXT_CHOICES:
+            if command == "!8ball" and not argument:
+                return "Uso: !8ball <pregunta>"
+            return random.choice(_TEXT_CHOICES[command])
+        if command == "!ping":
+            return "🏓 Saki está activa."
+        if command == "!quizuma":
+            tema = argument.casefold()
+            if tema == "cumpleanos":
+                tema = "cumpleaños"
+            if tema == "musica":
+                tema = "música"
+            if tema and tema not in _QUIZ_UMA:
+                return "Uso: !quizuma [personajes|cumpleaños|música]"
+            preguntas = _QUIZ_UMA[tema] if tema else [pregunta for grupo in _QUIZ_UMA.values() for pregunta in grupo]
+            pregunta, respuesta = random.choice(preguntas)
+            return f"🏇 {pregunta}\n\nRespuesta al revés: {respuesta[::-1]}"
+        if command == "!anagrama":
+            palabra = random.choice(_ANAGRAMAS)
+            letras = list(palabra)
+            random.shuffle(letras)
+            if "".join(letras) == palabra:
+                letras.reverse()
+            return f"🔤 Ordena estas letras: {' '.join(letras).upper()}\nPista: carreras.\nRespuesta al revés: {palabra[::-1]}"
+        if command == "!pokemon":
+            return _consulta_pokemon(argument) if argument else "Uso: !pokemon <nombre o número>"
+        if command == "!clima":
+            return _consulta_clima(argument) if argument else "Uso: !clima <ciudad>"
+        if command == "!moneda":
+            return f"🪙 Salió {random.choice(('cara', 'cruz'))}."
+        if command == "!dado":
+            try:
+                caras = int(argument or "6")
+            except ValueError:
+                caras = 0
+            return f"🎲 Salió {random.randint(1, caras)} (d{caras})." if 2 <= caras <= 100 else "Uso: !dado [2–100 caras]"
+        if command == "!elige":
+            opciones = [parte.strip() for parte in argument.split("|") if parte.strip()]
+            return f"🤔 Elijo: {random.choice(opciones)}" if len(opciones) >= 2 else "Uso: !elige pizza | sushi"
+        if command == "!rps":
+            jugadas = ("piedra", "papel", "tijera")
+            jugada = argument.casefold()
+            if jugada not in jugadas:
+                return "Uso: !rps piedra|papel|tijera"
+            saki = random.choice(jugadas)
+            resultado = ("Empate", "Ganaste", "Saki ganó")[(jugadas.index(jugada) - jugadas.index(saki)) % 3]
+            return f"Saki eligió {saki}. {resultado}."
+        if command == "!ship":
+            target = _extract_single_mention(event, argument)
+            if target is None:
+                return "Uso: !ship @usuario (una mención real)."
+            pareja = "|".join(sorted((author_id, target[0])))
+            porcentaje = int.from_bytes(hashlib.sha256(pareja.encode()).digest()[:4], "big") % 101
+            actor = _normalize_display_identity(event.message.author.nickname)
+            self._emit_text(
+                chat_id, f"💞 <@{actor}@> y <@{target[1]}@> — {porcentaje}% de compatibilidad ficticia.",
+                list(dict.fromkeys((author_id, target[0]))),
+            )
+            return None
+        if command in _PROFILE_COMMANDS:
+            return self._perfil_sin_historial(chat_id, command, author_id, event, argument)
+        if command in _ANILIST_COMMANDS:
+            return _consulta_anilist(command, argument) if argument else f"Uso: {command} <búsqueda>"
+        if command in _IMAGE_COMMANDS:
+            return self._imagen_citada(chat_id, event, command)
+        if command == "!imagen":
+            archivo, _, texto = argument.partition("|")
+            if not self._dispatch_local_asset(chat_id, IMAGE_DIR, archivo.strip() or "random"):
+                return "No encontré esa imagen en la carpeta bot_imagenes."
+            return texto.strip() or None
+        carpeta = IMAGE_DIR / _ASSET_COMMANDS[command]
+        if not self._dispatch_local_asset(chat_id, carpeta):
+            return f"No hay imágenes disponibles en bot_imagenes/{carpeta.name}."
+        return None
+
+    def _route_interaction(self, chat_id, author_id, event, command, argument):
         spec = _INTERACTION_INDEX.get(command)
-        if spec is None or (command == '!pat' and (argument.casefold() == 'top' or argument.casefold().startswith('historial'))):
+        if spec is None:
+            respuesta = self._comando_sin_estado(chat_id, author_id, event, command, argument)
+            if respuesta:
+                self._emit_text(chat_id, respuesta)
+            return
+        if command == '!pat' and (argument.casefold() == 'top' or argument.casefold().startswith('historial')):
             return
         target = _extract_single_mention(event, argument)
         if target is None:
